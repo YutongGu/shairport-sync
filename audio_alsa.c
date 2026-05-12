@@ -1016,7 +1016,7 @@ static int init(int argc, char **argv) {
   set_buffer_size_request = 0;
   config.alsa_use_hardware_mute = 0; // don't use it by default
 
-  config.audio_backend_latency_offset = 0;
+  // config.audio_backend_latency_offset = 0;
   config.audio_backend_buffer_desired_length = 0.200;
   config.audio_backend_buffer_interpolation_threshold_in_seconds =
       0.120; // below this, basic interpolation will be used to save time.

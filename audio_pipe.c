@@ -100,7 +100,8 @@ static int init(int argc, char **argv) {
   // set up default values first
 
   config.audio_backend_buffer_desired_length = 1.0;
-  config.audio_backend_latency_offset = 0;
+  // Commented out to allow the user to set the latency offset from the command line
+  // config.audio_backend_latency_offset = 0;
 
   // do the "general" audio  options. Note, these options are in the "general" stanza!
   parse_general_audio_options();
