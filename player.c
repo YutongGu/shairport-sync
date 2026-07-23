@@ -3657,7 +3657,15 @@ int player_stop(rtsp_conn_info *conn) {
   pthread_cleanup_pop(1); // release the player_create_delete_mutex
   if (response == 0) {    // if the thread was just stopped and deleted...
 #ifdef CONFIG_AIRPLAY_2
-    ptp_send_control_message_string("E"); // signify play is "E"nding
+    // Only end timing activity if this connection still owns the player.
+    // Otherwise a late stop from an interrupted session can clear the new
+    // session's active clock in nqptp and leave playback silent.
+    if (is_principal_conn(conn))
+      ptp_send_control_message_string("E"); // signify play is "E"nding
+    else
+      debug(2,
+            "Connection %d: player_stop skipping PTP \"E\" -- no longer principal_conn.",
+            conn->connection_number);
 #endif
 #ifdef CONFIG_METADATA
     send_ssnc_metadata('pend', NULL, 0, 1); // contains cancellation points
