@@ -136,6 +136,12 @@ int killOption = 0;
 int daemonisewith = 0;
 int daemonisewithout = 0;
 int log_to_syslog_selected = 0;
+
+// The backend latency offset, if set on the command line with -L/--latency.
+// It is applied after audio backend initialisation, which resets the offset and
+// re-reads the configuration file.
+double cli_backend_latency_offset = 0.0;
+int cli_backend_latency_offset_set = 0;
 #ifdef CONFIG_LIBDAEMON
 int log_to_default = 1; // needed if libdaemon used
 #endif
@@ -321,8 +327,8 @@ void usage(char *progname) {
     printf("    -a, --name=NAME         Set service name. Default is the hostname with first letter capitalised.\n");
     printf("    --password=PASSWORD     Require PASSWORD to connect. Default is no password. (Classic AirPlay only.)\n");
     printf("    -p, --port=PORT         Set RTSP listening port. Default 5000; 7000 for AirPlay 2.\n");
-    printf("    -L, --latency=FRAMES    [Deprecated] Set the latency for audio sent from an unknown device.\n");
-    printf("                            The default is to set it automatically.\n");
+    printf("    -L, --latency=SECONDS   Set the audio backend latency offset in seconds, to compensate for any fixed latency in the audio path.\n");
+    printf("                            It may be positive or negative. It overrides the audio_backend_latency_offset_in_seconds config setting. Default is 0.\n");
     printf("    -S, --stuffing=MODE     Set how to adjust current latency to match desired latency, where:\n");
     printf("                            \"basic\" inserts or deletes audio frames from packet frames with low processor overhead, and\n");
     printf("                            \"soxr\" uses libsoxr to minimally resample packet frames -- moderate processor overhead.\n");
@@ -405,7 +411,7 @@ int parse_options(int argc, char **argv) {
     {"on-stop", 'E', POPT_ARG_STRING, &config.cmd_stop, 0, NULL, NULL},
     {"wait-cmd", 'w', POPT_ARG_NONE, &config.cmd_blocking, 0, NULL, NULL},
     {"mdns", 'm', POPT_ARG_STRING, &config.mdns_name, 0, NULL, NULL},
-    {"latency", 'L', POPT_ARG_INT, &config.userSuppliedLatency, 0, NULL, NULL},
+    {"latency", 'L', POPT_ARG_DOUBLE, &cli_backend_latency_offset, 'L', NULL, NULL},
     {"stuffing", 'S', POPT_ARG_STRING, &stuffing, 'S', NULL, NULL},
     {"resync", 'r', POPT_ARG_INT, &resync_threshold_in_frames, 'r', NULL, NULL},
     {"timeout", 't', POPT_ARG_INT, &config.timeout, 't', NULL, NULL},
@@ -1535,6 +1541,9 @@ int parse_options(int argc, char **argv) {
         config.dont_check_timeout = 0;
         config.allow_session_interruption = 0;
       }
+      break;
+    case 'L':
+      cli_backend_latency_offset_set = 1;
       break;
 #ifdef CONFIG_METADATA
     case 'M':
@@ -3026,14 +3035,23 @@ int main(int argc, char **argv) {
   // If this latency is outside the max and min latensies that may be set by the source, clamp it to
   // fit.
 
+  // Apply -L/--latency after audio backend initialisation, as backends reset
+  // the offset while reading their configuration. The command line overrides
+  // audio_backend_latency_offset_in_seconds in the configuration file.
+  if (cli_backend_latency_offset_set) {
+    config.audio_backend_latency_offset = cli_backend_latency_offset;
+    debug(1, "audio backend latency offset set to %f seconds from the command line.",
+          config.audio_backend_latency_offset);
+  }
+
   // If they specify a non-standard latency, we suggest the user to use the
   // audio_backend_latency_offset instead.
 
   if (config.userSuppliedLatency) {
-    inform("The fixed latency setting is deprecated, as Shairport Sync gets the correct "
-           "latency automatically from the source.");
-    inform("Use the audio_backend_latency_offset_in_seconds setting "
-           "instead to compensate for timing issues.");
+    inform("The fixed latency setting (the \"latencies.default\" configuration file setting) is "
+           "deprecated, as Shairport Sync gets the correct latency automatically from the source.");
+    inform("Use the audio_backend_latency_offset_in_seconds setting or the -L/--latency command "
+           "line option instead to compensate for timing issues.");
     if ((config.userSuppliedLatency != 0) &&
         ((config.userSuppliedLatency < 4410) ||
          (config.userSuppliedLatency > BUFFER_FRAMES * 352 - 22050)))

@@ -271,13 +271,11 @@
 	  <option>
 		<p><opt>-L | --latency=</opt><arg>latency</arg></p>
 		<optdesc><p>
-		Use this to set the <arg>default latency</arg>, in frames, for audio coming from an
-		unidentified source or from an iTunes Version 9 or earlier source. The standard value
-		for the <arg>default latency</arg> is 88,200 frames, where there are 44,100
-    frames to the second.
+		Use this to set the audio backend latency offset, in seconds, to compensate for any
+		fixed latency in the audio path. The value may be positive or negative, e.g.
+		<opt>--latency=0.35</opt> or <opt>--latency=-0.1</opt>. It overrides the
+		<opt>audio_backend_latency_offset_in_seconds</opt> setting in the configuration file.
     </p>
-    <p>Please note that this feature is deprecated and will be removed in a future version
-    of shairport-sync.</p>
     </optdesc>
 	  </option>
 
