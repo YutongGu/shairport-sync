@@ -3397,7 +3397,14 @@ void player_thread_cleanup_handler(void *arg) {
 
 #ifdef CONFIG_AIRPLAY_2
   }
-  ptp_send_control_message_string("E");
+  // A connection can be interrupted after a new connection has become the
+  // principal one. Its cleanup must not end the new connection's timing
+  // activity in nqptp.
+  if (is_principal_conn(conn))
+    ptp_send_control_message_string("E");
+  else
+    debug(2, "Connection %d: player cleanup skipping PTP \"E\" -- no longer principal_conn.",
+          conn->connection_number);
 #endif
 
   if (conn->outbuf) {

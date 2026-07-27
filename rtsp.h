@@ -27,6 +27,9 @@ play_lock_r get_play_lock(rtsp_conn_info *conn, int allow_session_interruption);
 // this will release the play lock only if the conn has it or if the conn is NULL
 void release_play_lock(rtsp_conn_info *conn);
 
+// Non-zero if conn still controls the player, mDNS and PTP state.
+int is_principal_conn(rtsp_conn_info *conn);
+
 // initialise and completely delete the metadata stuff
 
 void metadata_init(void);
