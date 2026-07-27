@@ -15,6 +15,9 @@ void unlock_player();
 // this can be used to forcibly stop a play session
 int get_play_lock(rtsp_conn_info *conn, int allow_session_interruption);
 
+// Non-zero if conn still controls the player, mDNS and PTP state.
+int is_principal_conn(rtsp_conn_info *conn);
+
 // initialise and completely delete the metadata stuff
 
 void metadata_init(void);

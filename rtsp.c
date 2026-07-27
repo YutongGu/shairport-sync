@@ -573,6 +573,15 @@ void release_play_lock(rtsp_conn_info *conn) {
   pthread_rwlock_unlock(&principal_conn_lock);
 }
 
+int is_principal_conn(rtsp_conn_info *conn) {
+  int response = 0;
+  pthread_rwlock_rdlock(&principal_conn_lock);
+  if ((conn != NULL) && (principal_conn == conn))
+    response = 1;
+  pthread_rwlock_unlock(&principal_conn_lock);
+  return response;
+}
+
 // stop the current principal_conn from playing if necessary and make conn the principal_conn.
 
 int get_play_lock(rtsp_conn_info *conn, int allow_session_interruption) {

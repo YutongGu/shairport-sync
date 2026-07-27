@@ -131,6 +131,11 @@ int killOption = 0;
 int daemonisewith = 0;
 int daemonisewithout = 0;
 int log_to_syslog_selected = 0;
+
+// Applied after backend initialisation, because backends reset the offset while
+// reading their configuration.
+static double cli_backend_latency_offset = 0.0;
+static int cli_backend_latency_offset_set = 0;
 #ifdef CONFIG_LIBDAEMON
 int log_to_default = 1; // needed if libdaemon used
 #endif
@@ -292,8 +297,8 @@ void usage(char *progname) {
     printf("    -a, --name=NAME         Set service name. Default is the hostname with first letter capitalised.\n");
     printf("    --password=PASSWORD     Require PASSWORD to connect. Default is no password. (Classic AirPlay only.)\n");
     printf("    -p, --port=PORT         Set RTSP listening port. Default 5000; 7000 for AirPlay 2.\n");
-    printf("    -L, --latency=FRAMES    [Deprecated] Set the latency for audio sent from an unknown device.\n");
-    printf("                            The default is to set it automatically.\n");
+    printf("    -L, --latency=SECONDS   Set the audio backend latency offset in seconds, to compensate for a fixed latency in the audio path.\n");
+    printf("                            It may be positive or negative. It overrides the audio_backend_latency_offset_in_seconds config setting. Default is 0.\n");
     printf("    -S, --stuffing=MODE     Set how to adjust current latency to match desired latency, where:\n");
     printf("                            \"basic\" inserts or deletes audio frames from packet frames with low processor overhead, and\n");
     printf("                            \"soxr\" uses libsoxr to minimally resample packet frames -- moderate processor overhead.\n");
@@ -326,6 +331,10 @@ void usage(char *progname) {
     printf("    --log-to-syslog         Send debug and statistics information through syslog\n");
     printf("                            If used, this should be the first command line argument.\n");
     printf("    -u, --use-stderr        [Deprecated] This setting is not needed -- stderr is now used by default and syslog is selected using --log-to-syslog.\n");
+#ifdef CONFIG_AIRPLAY_2
+    printf("    -I, --deviceId=ID       Set the AirPlay device ID (default: derived from the hardware address).\n");
+    printf("    -O, --deviceIdOffset=N  Add an offset to the AirPlay device ID; useful for multiple instances.\n");
+#endif
     printf("\n");
     mdns_ls_backends();
     printf("\n");
@@ -346,6 +355,10 @@ int parse_options(int argc, char **argv) {
   // int i = 0;                     /* used for tracking options */
   int resync_threshold_in_frames = 0;
   int tolerance_in_frames = 0;
+#ifdef CONFIG_AIRPLAY_2
+  long long cli_device_id = 0;
+  long long cli_device_id_offset = 0;
+#endif
   poptContext optCon; /* context for parsing command-line options */
   struct poptOption optionsTable[] = {
       {"verbose", 'v', POPT_ARG_NONE, NULL, 'v', NULL, NULL},
@@ -364,7 +377,7 @@ int parse_options(int argc, char **argv) {
       {"on-stop", 'E', POPT_ARG_STRING, &config.cmd_stop, 0, NULL, NULL},
       {"wait-cmd", 'w', POPT_ARG_NONE, &config.cmd_blocking, 0, NULL, NULL},
       {"mdns", 'm', POPT_ARG_STRING, &config.mdns_name, 0, NULL, NULL},
-      {"latency", 'L', POPT_ARG_INT, &config.userSuppliedLatency, 0, NULL, NULL},
+      {"latency", 'L', POPT_ARG_DOUBLE, &cli_backend_latency_offset, 'L', NULL, NULL},
       {"stuffing", 'S', POPT_ARG_STRING, &stuffing, 'S', NULL, NULL},
       {"resync", 'r', POPT_ARG_INT, &resync_threshold_in_frames, 'r', NULL, NULL},
       {"timeout", 't', POPT_ARG_INT, &config.timeout, 't', NULL, NULL},
@@ -372,6 +385,10 @@ int parse_options(int argc, char **argv) {
       {"tolerance", 'z', POPT_ARG_INT, &tolerance_in_frames, 'z', NULL, NULL},
       {"use-stderr", 'u', POPT_ARG_NONE, NULL, 'u', NULL, NULL},
       {"log-to-syslog", 0, POPT_ARG_NONE, &log_to_syslog_selected, 0, NULL, NULL},
+#ifdef CONFIG_AIRPLAY_2
+      {"deviceId", 'I', POPT_ARG_LONGLONG, &cli_device_id, 0, NULL, NULL},
+      {"deviceIdOffset", 'O', POPT_ARG_LONGLONG, &cli_device_id_offset, 0, NULL, NULL},
+#endif
 #ifdef CONFIG_METADATA
       {"metadata-enable", 'M', POPT_ARG_NONE, &config.metadata_enabled, 'M', NULL, NULL},
       {"metadata-pipename", 0, POPT_ARG_STRING, &config.metadata_pipename, 0, NULL, NULL},
@@ -1363,6 +1380,9 @@ int parse_options(int argc, char **argv) {
         config.allow_session_interruption = 0;
       }
       break;
+    case 'L':
+      cli_backend_latency_offset_set = 1;
+      break;
 #ifdef CONFIG_METADATA
     case 'M':
       config.metadata_enabled = 1;
@@ -1401,13 +1421,20 @@ int parse_options(int argc, char **argv) {
   // finish the Airplay 2 options
 
 #ifdef CONFIG_AIRPLAY_2
+  // Command-line device ID settings take precedence over configuration file settings.
+  if (cli_device_id != 0)
+    temporary_airplay_id = cli_device_id;
+  if (cli_device_id_offset != 0)
+    temporary_airplay_id += cli_device_id_offset;
 
   char shared_memory_interface_name[256] = "";
   snprintf(shared_memory_interface_name, sizeof(shared_memory_interface_name), "/%s-%" PRIx64 "",
            config.appName, temporary_airplay_id);
   // debug(1, "smi name: \"%s\"", shared_memory_interface_name);
 
-  config.nqptp_shared_memory_interface_name = strdup(NQPTP_INTERFACE_NAME);
+  // Each AirPlay device ID needs its own nqptp client record. Reusing the
+  // default name lets one instance overwrite another instance's timing state.
+  config.nqptp_shared_memory_interface_name = strdup(shared_memory_interface_name);
 
   char apids[6 * 2 + 5 + 1]; // six pairs of digits, 5 colons and a NUL
   apids[6 * 2 + 5] = 0;      // NUL termination
@@ -1426,6 +1453,7 @@ int parse_options(int argc, char **argv) {
   }
 
   config.airplay_device_id = strdup(apids);
+  debug(1, "airplay_device_id: \"%s\".", config.airplay_device_id);
 
 #ifdef CONFIG_METADATA
   // If we are asking for metadata, turn on the relevant bits
