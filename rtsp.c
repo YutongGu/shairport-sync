@@ -2714,14 +2714,16 @@ void teardown_phase_two(rtsp_conn_info *conn) {
       free(conn->dacp_active_remote);
       conn->dacp_active_remote = NULL;
     }
-    clear_ptp_clock();
   }
 
-  // only update these things if you're (still) the principal conn
+  // Only clear the PTP timing peer and mDNS state if this connection is still the
+  // principal. A stale teardown racing a new session must not send a bare "T" that
+  // would wipe the new session's nqptp registration and leave playback silent.
   pthread_rwlock_wrlock(&principal_conn_lock); // don't let the principal_conn be changed
   pthread_cleanup_push(rwlock_unlock, (void *)&principal_conn_lock);
   if (principal_conn == conn) {
     if (conn->airplay_stream_category == ptp_stream) {
+      clear_ptp_clock();
       config.airplay_statusflags &= (0xffffffff - (1 << 11)); // DeviceSupportsRelay
       build_bonjour_strings(conn);
       debug(2, "Connection %d: TEARDOWN mdns_update on %s.", conn->connection_number,
@@ -2729,6 +2731,10 @@ void teardown_phase_two(rtsp_conn_info *conn) {
       mdns_update(NULL, secondary_txt_records);
     }
     principal_conn = NULL; // stop being principal_conn
+  } else if (conn->airplay_stream_category == ptp_stream) {
+    debug(2,
+          "Connection %d: TEARDOWN skipping PTP clear -- no longer principal_conn.",
+          conn->connection_number);
   }
   pthread_cleanup_pop(1); // release the principal_conn lock
   debug(2, "Connection %d: TEARDOWN %s -- close the connection complete", conn->connection_number,
