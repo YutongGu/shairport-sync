@@ -40,9 +40,36 @@
 #include <unistd.h>
 
 static int fd = -1;
+static uint64_t last_reader_missing_report = 0;
+static uint64_t last_reader_stalled_report = 0;
 
 char *pipename = NULL;
 char *default_pipe_name = "/tmp/shairport-sync-audio";
+
+// The pipe is opened non-blocking so that a slow or stopped reader can not block the
+// player thread. A missing reader is not an error -- play() will retry the open when
+// a reader returns.
+static int open_pipe_for_writing(void) {
+  int new_fd = try_to_open_pipe_for_writing(pipename);
+  if (new_fd >= 0) {
+    int flags = fcntl(new_fd, F_GETFL);
+    if ((flags == -1) || (fcntl(new_fd, F_SETFL, flags | O_NONBLOCK) == -1)) {
+      char errorstring[1024];
+      strerror_r(errno, (char *)errorstring, sizeof(errorstring));
+      debug(1, "audio pipe: error %d (\"%s\") setting non-blocking mode on \"%s\".", errno,
+            (char *)errorstring, pipename);
+      close(new_fd);
+      new_fd = -1;
+    }
+  }
+  return new_fd;
+}
+
+static void close_pipe(void) {
+  if (fd >= 0)
+    close(fd);
+  fd = -1;
+}
 
 static void start(__attribute__((unused)) int sample_rate,
                   __attribute__((unused)) int sample_format) {
@@ -52,7 +79,11 @@ static void start(__attribute__((unused)) int sample_rate,
   // "ENXIO  O_NONBLOCK | O_WRONLY is set, the named file is a FIFO, and no process has the FIFO
   // open for reading."
 
-  fd = try_to_open_pipe_for_writing(pipename);
+  // Keep an existing writer open across play sessions. Apart from avoiding a
+  // descriptor leak, this preserves the long-lived FIFO connection expected by
+  // existing readers.
+  if (fd == -1)
+    fd = open_pipe_for_writing();
   // we check that it's not a "real" error. From the "man 2 open" page:
   // "ENXIO  O_NONBLOCK | O_WRONLY is set, the named file is a FIFO, and no process has the FIFO
   // open for reading." Which is okay.
@@ -72,17 +103,44 @@ static int play(void *buf, int samples, __attribute__((unused)) int sample_type,
   // if the file is not open, try to open it.
   char errorstring[1024];
   if (fd == -1) {
-    fd = try_to_open_pipe_for_writing(pipename);
+    fd = open_pipe_for_writing();
   }
-  // if it's got a reader, write to it.
-  if (fd > 0) {
-    // int rc = non_blocking_write(fd, buf, samples * 4);
-    int rc = write(fd, buf, samples * 4);
-    if ((rc < 0) && (errno != EPIPE)) {
+
+  if (fd == -1) {
+    uint64_t now = get_absolute_time_in_ns();
+    if ((last_reader_missing_report == 0) ||
+        ((now - last_reader_missing_report) >= 5000000000)) {
+      debug(1, "audio pipe \"%s\": no reader is attached -- discarding audio.", pipename);
+      last_reader_missing_report = now;
+    }
+    return 0;
+  }
+
+  // The reader may go away during a track skip. SIGPIPE is ignored globally, so
+  // write() reports EPIPE instead. Close this stale descriptor so the next call can
+  // attach to a replacement reader.
+  ssize_t rc = write(fd, buf, (size_t)samples * 4);
+  if (rc < 0) {
+    if (errno == EPIPE) {
+      debug(1, "audio pipe \"%s\": reader detached (EPIPE); will reconnect.", pipename);
+      close_pipe();
+    } else if ((errno == EAGAIN) || (errno == EWOULDBLOCK)) {
+      uint64_t now = get_absolute_time_in_ns();
+      if ((last_reader_stalled_report == 0) ||
+          ((now - last_reader_stalled_report) >= 1000000000)) {
+        debug(1, "audio pipe \"%s\": reader is not draining; dropping audio to keep playback live.",
+              pipename);
+        last_reader_stalled_report = now;
+      }
+    } else if (errno != EINTR) {
       strerror_r(errno, (char *)errorstring, 1024);
       debug(1, "audio_pip play: error %d writing to the pipe named \"%s\": \"%s\".", errno,
             pipename, errorstring);
+      close_pipe();
     }
+  } else if (rc != (ssize_t)((size_t)samples * 4)) {
+    debug(1, "audio pipe \"%s\": short write of %zd of %zu bytes; dropping the remainder.",
+          pipename, rc, (size_t)samples * 4);
   }
   return 0;
 }
@@ -137,8 +195,7 @@ static int init(int argc, char **argv) {
 }
 
 static void deinit(void) {
-  if (fd > 0)
-    close(fd);
+  close_pipe();
 }
 
 static void help(void) {
