@@ -33,6 +33,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <memory.h>
+#include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -59,6 +61,11 @@ static uint64_t pending_audio_dropped = 0;
 static uint64_t pending_audio_eagain_count = 0;
 static int pending_audio_high_water_reported = 0;
 static int pending_audio_overflow_reported = 0;
+static pthread_mutex_t pending_audio_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pending_audio_cond = PTHREAD_COND_INITIALIZER;
+static pthread_t pending_audio_thread;
+static int pending_audio_thread_running = 0;
+static int pending_audio_thread_started = 0;
 
 char *pipename = NULL;
 char *default_pipe_name = "/tmp/shairport-sync-audio";
@@ -228,6 +235,40 @@ static pipe_write_result flush_pending_audio(void) {
   return pipe_write_drained;
 }
 
+// play() is called in relatively large blocks (100 ms in the AP2 case). A
+// 4 KiB FIFO can accept only part of such a block, even when its reader drains
+// continuously between calls. Retrying only from play() therefore caps output
+// at one FIFO capacity per callback and makes the retained queue grow without
+// bound. This thread waits for POLLOUT and drains the queue independently of
+// the player callback cadence.
+static void *pending_audio_thread_code(__attribute__((unused)) void *arg) {
+  while (1) {
+    pthread_mutex_lock(&pending_audio_mutex);
+    while (pending_audio_thread_running && (pending_audio_size == 0 || fd == -1))
+      pthread_cond_wait(&pending_audio_cond, &pending_audio_mutex);
+
+    if (!pending_audio_thread_running) {
+      pthread_mutex_unlock(&pending_audio_mutex);
+      break;
+    }
+
+    int poll_fd = fd;
+    pthread_mutex_unlock(&pending_audio_mutex);
+
+    struct pollfd poll_descriptor = {.fd = poll_fd, .events = POLLOUT, .revents = 0};
+    int poll_result = poll(&poll_descriptor, 1, 100);
+    if (poll_result <= 0)
+      continue;
+
+    pthread_mutex_lock(&pending_audio_mutex);
+    if (pending_audio_thread_running && fd == poll_fd && pending_audio_size > 0 &&
+        (poll_descriptor.revents & (POLLOUT | POLLERR | POLLHUP)))
+      flush_pending_audio();
+    pthread_mutex_unlock(&pending_audio_mutex);
+  }
+  return NULL;
+}
+
 static void start(__attribute__((unused)) int sample_rate,
                   __attribute__((unused)) int sample_format) {
 
@@ -239,6 +280,7 @@ static void start(__attribute__((unused)) int sample_rate,
   // Keep an existing writer open across play sessions. Apart from avoiding a
   // descriptor leak, this preserves the long-lived FIFO connection expected by
   // existing readers.
+  pthread_mutex_lock(&pending_audio_mutex);
   clear_pending_audio();
   if (fd == -1)
     fd = open_pipe_for_writing();
@@ -253,13 +295,17 @@ static void start(__attribute__((unused)) int sample_rate,
     warn("can not open audio pipe -- error %d (\"%s\") opening pipe: \"%s\".", errno,
          (char *)errorstring, pipename);
   }
+  pthread_cond_signal(&pending_audio_cond);
+  pthread_mutex_unlock(&pending_audio_mutex);
 }
 
 static int play(void *buf, int samples, __attribute__((unused)) int sample_type,
                 __attribute__((unused)) uint32_t timestamp,
                 __attribute__((unused)) uint64_t playtime) {
-  // if the file is not open, try to open it.
-  char errorstring[1024];
+  pthread_mutex_lock(&pending_audio_mutex);
+
+  // If the file is not open, try to open it. The worker owns all writes after
+  // this point, so it can retry as soon as the FIFO reader makes room.
   if (fd == -1) {
     fd = open_pipe_for_writing();
   }
@@ -272,55 +318,31 @@ static int play(void *buf, int samples, __attribute__((unused)) int sample_type,
       debug(1, "audio pipe \"%s\": no reader is attached -- discarding audio.", pipename);
       last_reader_missing_report = now;
     }
+    pthread_mutex_unlock(&pending_audio_mutex);
     return 0;
   }
 
-  // Drain retained audio before accepting a newer block. If the reader is
-  // still stalled, enqueue the new block and return immediately to the player.
-  pipe_write_result pending_result = flush_pending_audio();
-  if (pending_result == pipe_write_detached || pending_result == pipe_write_error)
-    return 0;
-  if (pending_result == pipe_write_stalled) {
-    enqueue_pending_audio((const uint8_t *)buf, (size_t)samples * bytes_per_frame);
-    return 0;
-  }
-
-  // The queue is empty. Retain any unwritten tail from this direct write rather
-  // than dropping it on a short non-blocking write.
-  size_t bytes = (size_t)samples * bytes_per_frame;
-  ssize_t rc = write(fd, buf, bytes);
-  if (rc > 0) {
-    if ((size_t)rc < bytes)
-      enqueue_pending_audio((const uint8_t *)buf + rc, bytes - (size_t)rc);
-    return 0;
-  }
-  if (rc == 0 || errno == EAGAIN || errno == EWOULDBLOCK) {
-    ++pending_audio_eagain_count;
-    enqueue_pending_audio((const uint8_t *)buf, bytes);
-    return 0;
-  }
-  if (errno == EINTR) {
-    enqueue_pending_audio((const uint8_t *)buf, bytes);
-    return 0;
-  }
-  if (errno == EPIPE) {
-    debug(1, "audio pipe \"%s\": reader detached (EPIPE); will reconnect.", pipename);
-    close_pipe();
-    clear_pending_audio();
-    return 0;
-  }
-
-  strerror_r(errno, errorstring, sizeof(errorstring));
-  debug(1, "audio_pipe play: error %d writing to the pipe named \"%s\": \"%s\".", errno,
-        pipename, errorstring);
-  close_pipe();
-  clear_pending_audio();
+  enqueue_pending_audio((const uint8_t *)buf, (size_t)samples * bytes_per_frame);
+  pthread_cond_signal(&pending_audio_cond);
+  pthread_mutex_unlock(&pending_audio_mutex);
   return 0;
 }
 
 static void stop(void) {
   // Keep the long-lived writer, but never replay old-track PCM in a new session.
+  pthread_mutex_lock(&pending_audio_mutex);
   clear_pending_audio();
+  pthread_mutex_unlock(&pending_audio_mutex);
+}
+
+// player_flush() marks an AirPlay discontinuity (for example, a track skip).
+// The pipe itself carries only PCM, so retaining its unwritten tail would make
+// stale pre-flush audio precede the new stream. Do not close the long-lived
+// FIFO writer: just discard audio that has not reached the reader yet.
+static void flush(void) {
+  pthread_mutex_lock(&pending_audio_mutex);
+  clear_pending_audio();
+  pthread_mutex_unlock(&pending_audio_mutex);
 }
 
 static int init(int argc, char **argv) {
@@ -369,12 +391,32 @@ static int init(int argc, char **argv) {
 
   debug(1, "audio pipe name is \"%s\"", pipename);
 
+  pending_audio_thread_running = 1;
+  int thread_error = pthread_create(&pending_audio_thread, NULL, pending_audio_thread_code, NULL);
+  if (thread_error != 0) {
+    pending_audio_thread_running = 0;
+    warn("could not create audio pipe writer thread: %s", strerror(thread_error));
+    return -1;
+  }
+  pending_audio_thread_started = 1;
+
   return 0;
 }
 
 static void deinit(void) {
+  pthread_mutex_lock(&pending_audio_mutex);
+  pending_audio_thread_running = 0;
+  pthread_cond_broadcast(&pending_audio_cond);
+  pthread_mutex_unlock(&pending_audio_mutex);
+  if (pending_audio_thread_started) {
+    pthread_join(pending_audio_thread, NULL);
+    pending_audio_thread_started = 0;
+  }
+
+  pthread_mutex_lock(&pending_audio_mutex);
   close_pipe();
   clear_pending_audio();
+  pthread_mutex_unlock(&pending_audio_mutex);
 }
 
 static void help(void) {
@@ -407,7 +449,7 @@ audio_output audio_pipe = {.name = "pipe",
                            .start = &start,
                            .stop = &stop,
                            .is_running = NULL,
-                           .flush = NULL,
+                           .flush = &flush,
                            .delay = NULL,
                            .stats = NULL,
                            .play = &play,
