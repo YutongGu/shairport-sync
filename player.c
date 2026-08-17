@@ -506,9 +506,10 @@ void player_put_packet(int original_format, seq_t seqno, uint32_t actual_timesta
       abuf = conn->audio_buffer + BUFIDX(seqno);
       conn->ab_write = seqno + 1;                 // move the write pointer to the next free space
     } else if (is_after(conn->ab_write, seqno)) { // newer than expected
-      int32_t gap = seqno - conn->ab_write;
-      if (gap <= 0)
-        debug(1, "Unexpected gap size: %d.", gap);
+      // Sequence numbers are 16-bit and wrap. is_after() has already
+      // established that this is a positive forward distance, so preserve
+      // the same wrapped interpretation when initialising missing packets.
+      int16_t gap = (int16_t)(seqno - conn->ab_write);
       int i;
       for (i = 0; i < gap; i++) {
         abuf = conn->audio_buffer + BUFIDX(conn->ab_write + i);
@@ -1823,18 +1824,27 @@ void player_thread_cleanup_handler(void *arg) {
   if (conn->airplay_type == ap_2) {
     debug(2, "Cancelling AP2 timing, control and audio threads...");
 
-    if (conn->airplay_stream_type == realtime_stream) {
+    if (conn->rtp_realtime_audio_thread_created) {
       debug(2, "Connection %d: Delete Realtime Audio Stream thread", conn->connection_number);
       pthread_cancel(conn->rtp_realtime_audio_thread);
       pthread_join(conn->rtp_realtime_audio_thread, NULL);
+      conn->rtp_realtime_audio_thread_created = 0;
 
-    } else if (conn->airplay_stream_type == buffered_stream) {
+    }
+
+    if (conn->rtp_buffered_audio_thread_created) {
 
       debug(2, "Connection %d: Delete Buffered Audio Stream thread", conn->connection_number);
       pthread_cancel(conn->rtp_buffered_audio_thread);
       pthread_join(conn->rtp_buffered_audio_thread, NULL);
+      conn->rtp_buffered_audio_thread_created = 0;
 
-    } else {
+    }
+
+    if ((!conn->rtp_realtime_audio_thread_created) &&
+        (!conn->rtp_buffered_audio_thread_created) &&
+        (conn->airplay_stream_type != realtime_stream) &&
+        (conn->airplay_stream_type != buffered_stream)) {
       die("Unrecognised Stream Type");
     }
 

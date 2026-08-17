@@ -313,6 +313,8 @@ typedef struct {
   pthread_t rtp_ap2_control_thread;
   pthread_t rtp_realtime_audio_thread;
   pthread_t rtp_buffered_audio_thread;
+  int rtp_realtime_audio_thread_created;
+  int rtp_buffered_audio_thread_created;
 
   int last_anchor_info_is_valid;
   uint32_t last_anchor_rtptime;

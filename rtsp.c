@@ -96,6 +96,28 @@
 #define plist_from_memory(plist_data, length, plist)                                               \
   plist_from_memory((plist_data), (length), (plist), NULL)
 #endif
+
+static void stop_ap2_realtime_audio_thread(rtsp_conn_info *conn) {
+  if (!conn->rtp_realtime_audio_thread_created)
+    return;
+
+  debug(2, "Connection %d: stopping previous AP2 realtime audio thread.",
+        conn->connection_number);
+  pthread_cancel(conn->rtp_realtime_audio_thread);
+  pthread_join(conn->rtp_realtime_audio_thread, NULL);
+  conn->rtp_realtime_audio_thread_created = 0;
+}
+
+static void stop_ap2_buffered_audio_thread(rtsp_conn_info *conn) {
+  if (!conn->rtp_buffered_audio_thread_created)
+    return;
+
+  debug(2, "Connection %d: stopping previous AP2 buffered audio thread.",
+        conn->connection_number);
+  pthread_cancel(conn->rtp_buffered_audio_thread);
+  pthread_join(conn->rtp_buffered_audio_thread, NULL);
+  conn->rtp_buffered_audio_thread_created = 0;
+}
 #endif
 
 #ifdef CONFIG_DBUS_INTERFACE
@@ -3301,6 +3323,13 @@ void handle_setup_2(rtsp_conn_info *conn, rtsp_message *req, rtsp_message *resp)
       case 96: {
         debug(1, "Connection %d. AP2 Realtime Audio Stream.", conn->connection_number);
         debug_log_rtsp_message(2, "Realtime Audio Stream SETUP incoming message", req);
+
+        // AirPlay clients may re-SETUP an existing connection. The receiver owns
+        // the connection's audio socket, so it must be stopped before a new one
+        // replaces that socket.
+        stop_ap2_realtime_audio_thread(conn);
+        stop_ap2_buffered_audio_thread(conn);
+
         conn->airplay_stream_type = realtime_stream;
         // bind a new UDP port and get a socket
         conn->local_realtime_audio_port = 0; // any port
@@ -3313,8 +3342,13 @@ void handle_setup_2(rtsp_conn_info *conn, rtsp_message *req, rtsp_message *resp)
         debug(2, "Connection %d: UDP realtime audio port opened: %u.", conn->connection_number,
               conn->local_realtime_audio_port);
 
-        pthread_create(&conn->rtp_realtime_audio_thread, NULL, &rtp_realtime_audio_receiver,
-                       (void *)conn);
+        int rc = pthread_create(&conn->rtp_realtime_audio_thread, NULL,
+                                &rtp_realtime_audio_receiver, (void *)conn);
+        if (rc == 0)
+          conn->rtp_realtime_audio_thread_created = 1;
+        else
+          debug(1, "Connection %d: error creating realtime audio thread: %s",
+                conn->connection_number, strerror(rc));
 
         plist_dict_set_item(stream0dict, "type", plist_new_uint(96));
         plist_dict_set_item(stream0dict, "dataPort",
@@ -3354,6 +3388,12 @@ void handle_setup_2(rtsp_conn_info *conn, rtsp_message *req, rtsp_message *resp)
       case 103: {
         debug(2, "Connection %d. AP2 Buffered Audio Stream.", conn->connection_number);
         debug_log_rtsp_message(2, "Buffered Audio Stream SETUP incoming message", req);
+
+        // See the realtime case above. Only one receiver may own the shared
+        // connection state and audio backend at a time.
+        stop_ap2_realtime_audio_thread(conn);
+        stop_ap2_buffered_audio_thread(conn);
+
         conn->airplay_stream_type = buffered_stream;
         // get needed stuff
 
@@ -3383,8 +3423,13 @@ void handle_setup_2(rtsp_conn_info *conn, rtsp_message *req, rtsp_message *resp)
         player_prepare_to_play(
             conn); // get capabilities of DAC before creating the buffered audio thread
 
-        pthread_create(&conn->rtp_buffered_audio_thread, NULL, &rtp_buffered_audio_processor,
-                       (void *)conn);
+        int rc = pthread_create(&conn->rtp_buffered_audio_thread, NULL,
+                                &rtp_buffered_audio_processor, (void *)conn);
+        if (rc == 0)
+          conn->rtp_buffered_audio_thread_created = 1;
+        else
+          debug(1, "Connection %d: error creating buffered audio thread: %s",
+                conn->connection_number, strerror(rc));
 
         plist_dict_set_item(stream0dict, "type", plist_new_uint(103));
         plist_dict_set_item(stream0dict, "dataPort",
