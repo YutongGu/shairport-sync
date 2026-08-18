@@ -2769,7 +2769,7 @@ int main(int argc, char **argv) {
   if (debug_level() <= 1) // keep FFmpeg stuff quiet unless verbosity is 2 or more
     av_log_set_level(AV_LOG_QUIET);
 
-#if LIBAVUTIL_VERSION_MAJOR >= 57
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 24, 100)
 
   // default multichannel on
   {
@@ -2970,7 +2970,7 @@ int main(int argc, char **argv) {
             if (strcmp(channel_id, "--") == 0) {
               found = 1;
             } else {
-#if LIBAVUTIL_VERSION_MAJOR >= 57
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 24, 100)
               const int buffer_size = 32;
               char buffer[buffer_size];
               enum AVChannel channel_index;
@@ -3223,7 +3223,7 @@ int main(int argc, char **argv) {
 #ifdef CONFIG_FFMPEG
   debug(2, "LIBAVUTIL_VERSION_MAJOR is %d", LIBAVUTIL_VERSION_MAJOR);
 
-#if LIBAVUTIL_VERSION_MAJOR >= 57
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 24, 100)
   unsigned int cc;
   for (cc = 1; cc <= 8; cc++) {
     AVChannelLayout output_channel_layout;

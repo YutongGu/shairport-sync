@@ -680,7 +680,7 @@ int setup_software_resampler(rtsp_conn_info *conn, ssrc_t ssrc) {
     // set the resampler's channel layout either automatically or use the
     // setting that has been given
 
-#if LIBAVUTIL_VERSION_MAJOR >= 57
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 24, 100)
     {
       AVChannelLayout input_channel_layout;
       av_channel_layout_from_mask(&input_channel_layout, input_layout);
@@ -777,7 +777,7 @@ int setup_software_resampler(rtsp_conn_info *conn, ssrc_t ssrc) {
     int64_t resampler_output_format = 0;
     int resampler_channels_found = 0;
 
-#if LIBAVUTIL_VERSION_MAJOR >= 57
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 24, 100)
 
     AVChannelLayout output_channel_layout = {0};
     av_opt_get_chlayout(swr, "out_chlayout", 0, &output_channel_layout);
@@ -3352,22 +3352,29 @@ void player_thread_cleanup_handler(void *arg) {
 #ifdef CONFIG_AIRPLAY_2
   if (conn->airplay_type == ap_2) {
     debug(2, "Cancelling AP2 timing, control and audio threads...");
-    if (conn->airplay_stream_type == realtime_stream) {
+    if (conn->rtp_realtime_audio_thread_created) {
       debug(2, "Connection %d: Delete Realtime Audio Stream thread", conn->connection_number);
       pthread_cancel(conn->rtp_realtime_audio_thread);
       pthread_join(conn->rtp_realtime_audio_thread, NULL);
+      conn->rtp_realtime_audio_thread_created = 0;
+    }
 
-    } else if (conn->airplay_stream_type == buffered_stream) {
-
+    if (conn->rtp_buffered_audio_thread_created) {
       debug(3,
             "Connection %d: Delete Buffered Audio Stream thread by player_thread_cleanup_handler",
             conn->connection_number);
       pthread_cancel(conn->rtp_buffered_audio_thread);
       pthread_join(conn->rtp_buffered_audio_thread, NULL);
+      conn->rtp_buffered_audio_thread_created = 0;
       debug(3,
             "Connection %d: Deleted Buffered Audio Stream thread by player_thread_cleanup_handler",
             conn->connection_number);
-    } else {
+    }
+
+    if ((!conn->rtp_realtime_audio_thread_created) &&
+        (!conn->rtp_buffered_audio_thread_created) &&
+        (conn->airplay_stream_type != realtime_stream) &&
+        (conn->airplay_stream_type != buffered_stream)) {
       die("Unrecognised Stream Type");
     }
 
