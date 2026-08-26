@@ -334,14 +334,12 @@ static void stop(void) {
   pthread_mutex_unlock(&pending_audio_mutex);
 }
 
-// player_flush() marks an AirPlay discontinuity (for example, a track skip).
-// The pipe itself carries only PCM, so retaining its unwritten tail would make
-// stale pre-flush audio precede the new stream. Do not close the long-lived
-// FIFO writer: just discard audio that has not reached the reader yet.
+// A FIFO has no flush operation. Keep unwritten PCM queued across an AirPlay
+// discontinuity so the reader receives a continuous stream; it will hear the
+// already queued tail before PCM from the post-flush stream. Do not close the
+// long-lived FIFO writer.
 static void flush(void) {
-  pthread_mutex_lock(&pending_audio_mutex);
-  clear_pending_audio();
-  pthread_mutex_unlock(&pending_audio_mutex);
+  // Nothing to do: FIFO readers must consume the queued PCM in order.
 }
 
 static int init(int argc, char **argv) {
